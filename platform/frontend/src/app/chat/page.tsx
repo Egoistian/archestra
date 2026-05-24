@@ -149,6 +149,7 @@ import ArchestraPromptInput, {
 import { resolveSharedConversationForkState } from "./shared-conversation-fork";
 
 const BROWSER_OPEN_KEY = "archestra-chat-browser-open";
+const RELOAD_PENDING_RESPONSE_TIMEOUT_MS = 10 * 60 * 1000;
 
 export function ChatPageContent({
   routeConversationId,
@@ -163,6 +164,50 @@ export function ChatPageContent({
   const [conversationId, setConversationId] = useState<string | undefined>(
     routeConversationId,
   );
+  const [reloadPendingResponseStartedAt, setReloadPendingResponseStartedAt] =
+    useState<number | null>(null);
+
+  const markPendingResponse = useCallback((id: string | undefined) => {
+    if (!id || typeof window === "undefined") return;
+
+    const startedAt = Date.now();
+    localStorage.setItem(
+      conversationStorageKeys(id).pendingResponse,
+      String(startedAt),
+    );
+    setReloadPendingResponseStartedAt(startedAt);
+  }, []);
+
+  const clearPendingResponse = useCallback((id: string | undefined) => {
+    if (!id || typeof window === "undefined") return;
+
+    localStorage.removeItem(conversationStorageKeys(id).pendingResponse);
+    setReloadPendingResponseStartedAt(null);
+  }, []);
+
+  useEffect(() => {
+    if (!conversationId || typeof window === "undefined") {
+      setReloadPendingResponseStartedAt(null);
+      return;
+    }
+
+    const storedValue = localStorage.getItem(
+      conversationStorageKeys(conversationId).pendingResponse,
+    );
+    const startedAt = storedValue ? Number(storedValue) : Number.NaN;
+    if (
+      !Number.isFinite(startedAt) ||
+      Date.now() - startedAt > RELOAD_PENDING_RESPONSE_TIMEOUT_MS
+    ) {
+      localStorage.removeItem(
+        conversationStorageKeys(conversationId).pendingResponse,
+      );
+      setReloadPendingResponseStartedAt(null);
+      return;
+    }
+
+    setReloadPendingResponseStartedAt(startedAt);
+  }, [conversationId]);
 
   useEffect(() => {
     if (routeConversationId) {
@@ -926,6 +971,19 @@ export function ChatPageContent({
   const contextTokensUsed = chatSession?.contextTokensUsed;
   const contextCompaction = chatSession?.contextCompaction;
   const recordContextCompaction = chatSession?.recordContextCompaction;
+  const lastPersistedMessage = persistedConversationMessages.at(-1) as
+    | UIMessage
+    | undefined;
+  const hasPersistedChatError = (conversation?.chatErrors?.length ?? 0) > 0;
+  const isReloadPendingResponse =
+    !!reloadPendingResponseStartedAt &&
+    Date.now() - reloadPendingResponseStartedAt <=
+      RELOAD_PENDING_RESPONSE_TIMEOUT_MS &&
+    status === "ready" &&
+    lastPersistedMessage?.role === "user" &&
+    messages.length > 0 &&
+    !hasPersistedChatError;
+  const displayedStatus = isReloadPendingResponse ? "streaming" : status;
 
   const syncPersistedMessageMetadata = useCallback(
     (persistedMessages: UIMessage[]) => {
@@ -954,6 +1012,28 @@ export function ChatPageContent({
 
     syncPersistedMessageMetadata(persistedConversationMessages);
   }, [persistedConversationMessages, status, syncPersistedMessageMetadata]);
+
+  useEffect(() => {
+    if (!conversationId || !reloadPendingResponseStartedAt) {
+      return;
+    }
+
+    const pendingExpired =
+      Date.now() - reloadPendingResponseStartedAt >
+      RELOAD_PENDING_RESPONSE_TIMEOUT_MS;
+    const responsePersisted =
+      !!lastPersistedMessage && lastPersistedMessage.role !== "user";
+
+    if (pendingExpired || responsePersisted || hasPersistedChatError) {
+      clearPendingResponse(conversationId);
+    }
+  }, [
+    clearPendingResponse,
+    conversationId,
+    hasPersistedChatError,
+    lastPersistedMessage,
+    reloadPendingResponseStartedAt,
+  ]);
 
   const {
     conversationAgentId,
@@ -1230,6 +1310,7 @@ export function ChatPageContent({
       });
     }
 
+    markPendingResponse(conversationId);
     sendMessage({
       role: "user",
       parts: ensureNonEmptyParts(parts),
@@ -1245,22 +1326,16 @@ export function ChatPageContent({
     sendMessage,
     setMessages,
     status,
+    markPendingResponse,
   ]);
 
-  // Poll for the assistant response when the page was reloaded mid-stream.
-  // After reload the DB may only contain the user message (persisted early by
-  // the backend). The assistant response arrives once the backend stream
-  // finishes. We poll until the last message is no longer a user message.
+  // Poll for the assistant response when this browser started a response and
+  // then reloaded mid-stream. The DB may only contain the user message until the
+  // detached backend stream finishes and persists the assistant response.
   useEffect(() => {
-    if (!conversationId || status === "streaming" || status === "submitted") {
+    if (!conversationId || !isReloadPendingResponse) {
       return;
     }
-
-    const lastMsg = conversation?.messages?.at(-1) as UIMessage | undefined;
-    const isWaitingForAssistant =
-      lastMsg?.role === "user" && messages.length > 0;
-
-    if (!isWaitingForAssistant) return;
 
     const interval = setInterval(() => {
       queryClient.invalidateQueries({
@@ -1269,13 +1344,7 @@ export function ChatPageContent({
     }, 3000);
 
     return () => clearInterval(interval);
-  }, [
-    conversationId,
-    conversation?.messages,
-    messages.length,
-    status,
-    queryClient,
-  ]);
+  }, [conversationId, isReloadPendingResponse, queryClient]);
 
   // Auto-focus textarea when status becomes ready (message sent or stream finished)
   // or when conversation loads (e.g., new chat created, hard refresh)
@@ -1368,6 +1437,7 @@ export function ChatPageContent({
       }
     }
 
+    markPendingResponse(conversationId);
     sendMessage?.({
       role: "user",
       parts: ensureNonEmptyParts(parts),
@@ -1633,6 +1703,7 @@ export function ChatPageContent({
       searchParams,
     });
 
+    markPendingResponse(conversationId);
     sendMessage({
       role: "user",
       parts: [{ type: "text", text: initialUserPrompt }],
@@ -1646,6 +1717,7 @@ export function ChatPageContent({
     searchParams,
     sendMessage,
     status,
+    markPendingResponse,
   ]);
 
   useEffect(() => {
@@ -1662,12 +1734,13 @@ export function ChatPageContent({
 
     oauthReauthResumeTriggeredRef.current = true;
     clearOAuthReauthChatResume();
+    markPendingResponse(conversationId);
     sendMessage({
       role: "user",
       parts: [{ type: "text", text: pendingReauthResume.message }],
       metadata: { createdAt: new Date().toISOString() },
     });
-  }, [conversationId, sendMessage, status]);
+  }, [conversationId, sendMessage, status, markPendingResponse]);
 
   // Check if the conversation's agent was deleted
   const isAgentDeleted = conversationId && conversation && !conversation.agent;
@@ -1998,7 +2071,7 @@ export function ChatPageContent({
                     conversationId={conversationId}
                     agentId={currentProfileId || initialAgentId || undefined}
                     messages={messages}
-                    status={status}
+                    status={displayedStatus}
                     isContextCompacting={isContextCompacting}
                     contextCompactionFeedback={manualCompactionFeedback}
                     optimisticToolCalls={optimisticToolCalls}
@@ -2029,6 +2102,7 @@ export function ChatPageContent({
                         const editedText =
                           editedPart?.type === "text" ? editedPart.text : "";
                         if (editedText?.trim()) {
+                          markPendingResponse(conversationId);
                           sendMessage({
                             role: "user",
                             parts: [{ type: "text", text: editedText }],
